@@ -27,6 +27,12 @@ events:
   max_per_minute: 30         # hard ceiling across all sources
   min_interval_s: 5          # the same event cannot repeat faster than this
 
+# The bridge's own log lines (connections, retries, errors) go to Nominal as the log
+# channel `bridge.log` in the health stream's dataset, on the same timeline as the data.
+logs:
+  min_level: info            # trace | debug | info | warning | error
+  # enabled: false           # keep them on stdout only
+
 health:
   stream: obs                # bridge.source_up / bridge.points_total per source
 
@@ -118,6 +124,20 @@ sources:
       squall-optical: http://127.0.0.1:21316/metrics
       couloir: http://127.0.0.1:21318/metrics
       graupel: http://127.0.0.1:21401/metrics
+
+  # Logs from the kit's own containers, as the log channel `containers.log`. Off by
+  # default: it needs the Podman or Docker socket mounted into the bridge (see the
+  # commented volume line in the compose file), and that socket can control every
+  # container on the host. Only enable it where your security policy allows.
+  - name: kit-logs
+    type: container_logs
+    enabled: false
+    stream: obs
+    socket: /run/container.sock
+    containers: [sleet, supercell, couloir, squall-rf, squall-optical, rf-fm-demod-skill,
+                 ir-search-and-track-skill]
+    min_level: warning
+    exclude: ["send exceeded threshold"]      # Squall logs this several times a second
 
 # ── Nominal data model, used only by `nominal-bridge provision` ──────────────
 # A dataset whose env variable is already set is reused as is; otherwise it is found

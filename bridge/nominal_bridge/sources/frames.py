@@ -2,6 +2,10 @@
 
 Derived channels are computed on the fly; the frames themselves are recorded to disk
 so they can be rendered to MP4 and uploaded as a Nominal video channel afterwards.
+With a `video:` block the frames also go live into a Nominal video channel, each one
+stamped with the time it arrived:
+
+    video: {channel: ir.video.live, bitrate_kbps: 1500}
 
 To read frames from a different transport, subclass FrameSource and override
 `frames()`; everything else (statistics, recording, snapshots) is inherited.
@@ -18,6 +22,7 @@ from typing import AsyncIterator
 
 import numpy as np
 
+from .. import video
 from ..core import Source, register_source
 from ..util import now_ns, prune
 from .squall import Tap
@@ -41,6 +46,8 @@ class FrameSource(Source):
         "snapshot_png_s": 30,            # 0 = off; writes <capture_dir>/<prefix>_latest.png
         "record": {"enabled": True, "every_n": 2, "keep": 7200, "dir": None},
         "couloir": None,
+        # live video channel in Nominal: {channel, bitrate_kbps, every_n, target, tags}
+        "video": None,
     }
 
     @classmethod
@@ -53,6 +60,13 @@ class FrameSource(Source):
                             "from the sensor)")
         if cfg.get("couloir") and cfg["couloir"].get("kind") not in ("ir", "rf"):
             problems.append("couloir.kind must be 'ir' or 'rf'")
+        v = cfg.get("video")
+        if v is not None and v is not False:
+            if not isinstance(v, dict) or not v.get("channel"):
+                problems.append("video: needs a `channel`, e.g. video: {channel: ir.video.live}")
+            for k in ("width", "height"):
+                if cfg.get(k) and int(cfg[k]) % 2:
+                    problems.append(f"video needs an even {k} (H.264); {k} is {cfg[k]}")
         return problems
 
     def __init__(self, name, cfg, ctx):
@@ -66,6 +80,12 @@ class FrameSource(Source):
         self._rec_dir: Path | None = None
         self.tap: Tap | None = None
         self._last_rx = 0.0
+        vcfg = self.cfg.get("video")
+        self.vcfg = vcfg if isinstance(vcfg, dict) and vcfg.get("enabled", True) else None
+        self._vs = None
+        self._video_retry_at = 0.0
+        self._video_opening = False
+        self.video_sent = self.video_dropped = 0
 
     @property
     def frame_bytes(self) -> int | None:
@@ -94,6 +114,7 @@ class FrameSource(Source):
         watch = None
         try:
             await self.setup()
+            await self.open_video()
             if self.tap:
                 watch = asyncio.create_task(self.tap.watch(lambda: self._last_rx))
             async for ts_ns, data in self.frames():
@@ -104,6 +125,77 @@ class FrameSource(Source):
                 watch.cancel()
             if self.tap:
                 await asyncio.to_thread(self.tap.release)
+            await self.close_video()
+
+    # ── live video ───────────────────────────────────────────────────────────
+    async def open_video(self) -> None:
+        if not self.vcfg or self._vs is not None or self._video_opening:
+            return
+        reason = video.available()
+        if reason:
+            self.ctx.log(f"video: live video unavailable ({reason}); frames are still "
+                         "recorded for rendering later", level="warning")
+            self.vcfg = None
+            return
+        found = self.ctx.video_datasets()
+        if self.vcfg.get("target"):
+            found = [f for f in found if f[0] == self.vcfg["target"]]
+        if not found:
+            self.ctx.log(f"video: no Nominal dataset for stream '{self.cfg['stream']}' "
+                         f"(dry run?); not streaming {self.vcfg['channel']}")
+            self.vcfg = None
+            return
+        target, ds = found[0]
+        v = video._mod()
+        tags = {**self.ctx.tags, **(self.vcfg.get("tags") or {})}
+        self._video_opening = True
+        try:
+            self._vs = await asyncio.to_thread(
+                video.open_stream, ds, v.Src.app(int(self.width), int(self.height)),
+                video.make_options({"bitrate_kbps": self.vcfg.get("bitrate_kbps", 1500),
+                                    "codec": self.vcfg.get("codec")}),
+                self.vcfg["channel"], tags)
+            self.ctx.log(f"video: live {self.width}x{self.height} -> {ds.name} / "
+                         f"{self.vcfg['channel']} (target '{target}')")
+        except Exception as e:
+            self._vs = None
+            self._video_retry_at = time.monotonic() + 15
+            self.ctx.log(f"video: could not start live stream: {e!r} "
+                         f"{getattr(e, '__cause__', '') or ''}; retrying in 15 s", level="warning")
+        finally:
+            self._video_opening = False
+
+    async def close_video(self) -> None:
+        vs, self._vs = self._vs, None
+        if vs is not None:
+            try:
+                await asyncio.to_thread(vs.close)
+            except Exception:
+                pass
+
+    def _send_video(self, ts_ns: int, data: bytes, mono: float) -> None:
+        if self._vs is None:
+            if not self._video_opening and mono >= self._video_retry_at:
+                try:
+                    asyncio.get_running_loop().create_task(self.open_video())
+                except RuntimeError:
+                    pass
+                self._video_retry_at = mono + 15
+            return
+        try:
+            rgb = video.to_rgb(self._image_raw(data), self.cfg["pixel_format"], self.full_scale)
+            if self._vs.send_frame(rgb, timestamp_ns=ts_ns):
+                self.video_sent += 1
+            else:
+                self.video_dropped += 1
+        except Exception as e:
+            self.ctx.log(f"video: stream stopped ({e!r}); restarting", level="warning")
+            vs, self._vs = self._vs, None
+            self._video_retry_at = mono + 5
+            try:
+                vs.close()
+            except Exception:
+                pass
 
     # ── per-frame work ───────────────────────────────────────────────────────
     def process(self, ts_ns: int, data: bytes, mono: float | None = None) -> None:
@@ -128,6 +220,14 @@ class FrameSource(Source):
             self._png(data)
         if self.record["enabled"] and self.n % max(int(self.record["every_n"]), 1) == 0:
             self._record(ts_ns, data)
+        if self.vcfg and self.n % max(int(self.vcfg.get("every_n", 1)), 1) == 0:
+            self._send_video(ts_ns, data, mono)
+
+    def _image_raw(self, data: bytes) -> np.ndarray:
+        a = np.frombuffer(data, dtype=self.dtype)
+        if self.planes == 3:
+            return a.reshape(self.height, self.width, 3)
+        return a.reshape(self.height, self.width)
 
     def _image(self, data: bytes) -> np.ndarray:
         a = np.frombuffer(data, dtype=self.dtype)
@@ -155,6 +255,9 @@ class FrameSource(Source):
         e("frame.saturated_px", int((img >= self.full_scale).sum()))
         e("frame.bright_px", bright)
         e("frame.count", self.n)
+        if self.vcfg:
+            e("video.frames_sent_total", self.video_sent)
+            e("video.frames_dropped_total", self.video_dropped)
         if bright:
             ys, xs = np.where(img > max(level, p999 * 0.9))
             if len(xs):
@@ -230,6 +333,7 @@ class UdpFrameSource(FrameSource):
     async def run(self) -> None:
         if self.cfg["replay"]:
             await self.setup()
+            await self.open_video()
             files = sorted(Path(self.cfg["replay"]).glob("*.raw"))
             for i, f in enumerate(files):
                 ts = int(f.stem) if f.stem.isdigit() else now_ns()
@@ -237,6 +341,7 @@ class UdpFrameSource(FrameSource):
                 if i % 50 == 0:
                     await asyncio.sleep(0)
             self.ctx.log(f"replayed {len(files)} frames")
+            await self.close_video()
             return
         try:
             await super().run()

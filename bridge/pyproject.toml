@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+video = ["nominal[video]>=1.186.0"]
 
 [project.scripts]
 nominal-bridge = "nominal_bridge.__main__:main"

@@ -35,6 +35,17 @@ class Event:
     properties: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class LogEntry:
+    stream: str            # dataset the log channel lives in
+    channel: str           # e.g. bridge.log, containers.log
+    ts_ns: int
+    level: str             # trace | debug | info | warning | error
+    message: str
+    args: dict[str, str] = field(default_factory=dict)   # source, container, ...
+    printed: bool = False  # already on stdout (the bridge's own lines)
+
+
 # ── registries ───────────────────────────────────────────────────────────────
 SOURCE_TYPES: dict[str, type["Source"]] = {}
 SINK_TYPES: dict[str, type["Sink"]] = {}
@@ -88,8 +99,13 @@ class Sink:
 
     async def start(self, streams: set[str]) -> None: ...
     def write(self, point: Point) -> None: ...
+    def log(self, entry: LogEntry) -> None: ...
     async def event(self, event: Event) -> None: ...
     async def close(self) -> None: ...
+
+    def video_datasets(self, stream: str) -> list[tuple[str, Any]]:
+        """(target name, Nominal dataset) pairs that live video for `stream` can go to."""
+        return []
 
 
 @register_sink("memory")
@@ -100,6 +116,10 @@ class MemorySink(Sink):
         super().__init__(cfg or {})
         self.points: list[Point] = []
         self.events: list[Event] = []
+        self.logs: list[LogEntry] = []
+
+    def log(self, entry: LogEntry) -> None:
+        self.logs.append(entry)
 
     def write(self, point: Point) -> None:
         self.points.append(point)
@@ -164,6 +184,14 @@ class Hub:
         for s in self.sinks:
             s.write(point)
 
+    def log(self, entry: LogEntry) -> None:
+        self.streams.add(entry.stream)
+        for s in self.sinks:
+            try:
+                s.log(entry)
+            except Exception:
+                pass
+
     def event(self, event: Event, key: str | None = None) -> bool:
         if not self.enabled_events or not self.gate.allow(key or f"{event.source}:{event.name}"):
             return False
@@ -197,6 +225,12 @@ class Hub:
                 self.event(Event(f"{st['label']} lost", "INFO", now_ns(), source,
                                  description=f"No activity for {st['timeout_s']:g} s",
                                  properties=dict(st["properties"])), key=f"{source}:{key}:off")
+
+    def video_datasets(self, stream: str) -> list[tuple[str, Any]]:
+        out = []
+        for s in self.sinks:
+            out += s.video_datasets(stream)
+        return out
 
     async def drain(self) -> None:
         if self._tasks:
@@ -236,8 +270,20 @@ class Context:
                  ts_ns: int | None = None, properties: dict | None = None) -> None:
         self.hub.presence(self.name, key, label, timeout_s, ts_ns, properties)
 
-    def log(self, *parts) -> None:
-        log(f"[{self.name}]", *parts)
+    def video_datasets(self, stream: str | None = None) -> list[tuple[str, Any]]:
+        """Datasets (one per Nominal target) that live video for this source goes to.
+        Empty in a dry run."""
+        return self.hub.video_datasets(stream or self.stream)
+
+    def log(self, *parts, level: str | None = None) -> None:
+        log(f"[{self.name}]", *parts, level=level, source=self.name)
+
+    def log_entry(self, message: str, *, level: str = "info", ts_ns: int | None = None,
+                  args: dict[str, str] | None = None, channel: str = "log",
+                  stream: str | None = None) -> None:
+        """Forward a log line from the system being monitored (not the bridge's own)."""
+        self.hub.log(LogEntry(stream or self.stream, channel, ts_ns or now_ns(), level,
+                              message, {"source": self.name, **(args or {})}))
 
 
 # ── sources ──────────────────────────────────────────────────────────────────

@@ -113,6 +113,8 @@ Run `nominal-bridge types -v` for every source type with all its options and def
 | `prometheus` | `/metrics` endpoints | `obs.<metric>` tagged by service and the metric's labels |
 | `adsb_sbs` | BaseStation (SBS-1) TCP feed | `adsb.*` per aircraft, tagged by `icao` |
 | `json_lines` | One JSON object per datagram / line | `<prefix>.<field path>` |
+| `video_stream` | An encoded video feed: MPEG-TS or RTP over UDP, RTSP, or a file | A live video channel (`channel`), plus `video.up` and `video.restarts_total` tagged by channel |
+| `container_logs` | Other containers' logs through the Podman or Docker socket (off by default) | Log channel `containers.log`, tagged by `container` and `level` |
 
 Options every source accepts: `name` (unique), `type`, `stream`, `tags` (added to every
 point), `enabled`.
@@ -200,6 +202,84 @@ what size was expected.
 
 With `health: {stream: obs}` the bridge reports `bridge.source_up` and
 `bridge.points_total` per source, so a dead feed is visible in Nominal.
+
+## Logs in Nominal
+
+**The bridge's own logs** go to Nominal by default, as the log channel `bridge.log` in the
+health stream's dataset (`obs` in the shipped configs). Connections, retries, refused
+sensor slots, malformed messages and size mismatches then sit on the same timeline as the
+data, so a flat chart can be checked against what the bridge saw at that moment. Each
+line is tagged with `source` (which feed) and `level`. Change the threshold with
+`logs: {min_level: warning}` or turn it off with `logs: {enabled: false}`.
+
+**The kit's own logs** (Sleet, Squall, your skills) can come in too, as `containers.log`.
+Some failures only show up there. For example, a skill that loses its Squall slot logs
+"no dynamic UDP destination slots are available" and reports DEGRADED, while the bridge
+looks healthy.
+
+This is off by default because the bridge reads them through the container engine's
+socket, and that socket can start, stop and change any container on the host. The
+bridge only reads logs, but turn it on only where your security policy allows. To enable:
+
+1. Mount the socket into the bridge (uncomment the line in the compose file):
+   - rootful Podman: `/run/podman/podman.sock`
+   - rootless Podman: `$XDG_RUNTIME_DIR/podman/podman.sock`. Start it once with
+     `systemctl --user enable --now podman.socket`.
+   - Docker: `/var/run/docker.sock`
+
+   On SELinux hosts the bridge also needs `security_opt: [label=disable]`, or it can't
+   open the socket.
+2. Set `enabled: true` on the `kit-logs` source and list your containers by name.
+
+Lines are filtered by `min_level` (default `warning`) and `exclude` patterns, and
+capped at `max_lines_per_s` per container (default 20). Excess lines are counted in
+`containers.log_lines_dropped_total` rather than sent. JSON logs, Rust tracing, spdlog and
+plain `WARN ...`-style lines are understood. Lines with no recognisable level count as
+`default_level` (info).
+
+## Live video
+
+Video reaches Nominal as a live video channel over WebRTC. That needs the `video`
+extra (in the image by default; `pip install '.[video]'` plus GStreamer 1.20+ outside
+it) and **outbound UDP** from the bridge host to Nominal, not only HTTPS. If the network
+only allows HTTPS, the video source keeps restarting and says so in `bridge.log`; record
+the feed to a file instead and upload it onto the same timeline afterwards with the
+SDK's `Dataset.add_video`.
+
+**A camera or encoder stream.** Point the encoder at the bridge:
+
+```yaml
+  - name: tower-eo-video
+    type: video_stream
+    stream: sensor
+    input: udp_mpegts          # udp_mpegts | udp_rtp | rtsp | file | test
+    port: 5600                 # udp inputs
+    # url: rtsp://camera/stream  (rtsp)   path: /capture/x.ts  (file)
+    channel: tower.eo.video
+    bitrate_kbps: 4000
+    # codec, resolution: [w, h], fps, transcode: true   (optional)
+```
+
+Test without a camera: `ffmpeg -re -i clip.mp4 -c:v libx264 -tune zerolatency -f mpegts udp://<bridge-host>:5600`.
+`input: test` streams a built-in test pattern, handy for proving the network path.
+
+**Frames from your own software.** Add `video:` to a `udp_frames` source and the frames
+it already receives are also sent as video. Width and height must be even, and every
+frame the same size, so pad or resize variable-size chips before sending.
+
+```yaml
+    video:
+      channel: tower.detections.video
+      bitrate_kbps: 1500
+      every_n: 1               # send every nth frame
+```
+
+`mono16` frames are contrast-stretched (0.1 to 99.9 percentile) for display; the stats
+channels still use the raw values. Sent and dropped frames are counted in
+`<prefix>.video.frames_sent_total` / `frames_dropped_total`.
+
+In our testing 640x512 at 15 fps was clean and 1280x720 at 30 fps dropped UDP packets
+on loopback, so start small and step up.
 
 ## Squall destination slots
 

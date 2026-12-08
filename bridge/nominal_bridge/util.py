@@ -15,8 +15,46 @@ def now_ns() -> int:
     return time.time_ns()
 
 
-def log(*parts) -> None:
-    print(datetime.now(timezone.utc).strftime("%H:%M:%S"), *parts, flush=True)
+LEVELS = {"trace": 0, "debug": 1, "info": 2, "warning": 3, "error": 4}
+_LEVEL_ALIASES = {"warn": "warning", "err": "error", "fatal": "error", "critical": "error",
+                  "crit": "error", "notice": "info", "information": "info", "dbg": "debug"}
+_GUESS_ERROR = re.compile(r"\b(error|failed|exception|traceback)\b", re.I)
+_GUESS_WARN = re.compile(r"\b(refused|not reachable|retrying|restarting|lost|stopped|"
+                         r"no data|mismatch|ignoring|ignored|closed|timed out|unavailable)\b", re.I)
+
+# Set by the runner so log lines also reach the sinks: hook(level, text, source).
+LOG_HOOK = None
+_in_hook = False
+
+
+def norm_level(name: str | None) -> str | None:
+    if not name:
+        return None
+    n = str(name).strip().lower()
+    n = _LEVEL_ALIASES.get(n, n)
+    return n if n in LEVELS else None
+
+
+def guess_level(text: str) -> str:
+    if _GUESS_ERROR.search(text):
+        return "error"
+    if _GUESS_WARN.search(text):
+        return "warning"
+    return "info"
+
+
+def log(*parts, level: str | None = None, source: str = "bridge") -> None:
+    text = " ".join(str(p) for p in parts)
+    print(datetime.now(timezone.utc).strftime("%H:%M:%S"), text, flush=True)
+    global _in_hook
+    if LOG_HOOK is not None and not _in_hook:      # never recurse if a sink logs an error
+        _in_hook = True
+        try:
+            LOG_HOOK(norm_level(level) or guess_level(text), text, source)
+        except Exception:
+            pass
+        finally:
+            _in_hook = False
 
 
 def iso_to_ns(text: str) -> int | None:
