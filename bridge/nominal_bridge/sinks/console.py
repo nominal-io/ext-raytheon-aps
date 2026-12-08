@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 
-from ..core import Event, Point, Sink, register_sink
+from ..core import Event, LogEntry, Point, Sink, register_sink
 from ..util import log
 
 
@@ -34,6 +34,12 @@ class ConsoleSink(Sink):
             log(f"-- {self._since / (now - self._last):.0f} points/s, "
                 f"{len(self.counts)} channels, {len(self.series)} series so far")
             self._last, self._since = now, 0
+
+    def log(self, entry: LogEntry) -> None:
+        if not entry.printed:          # the bridge's own lines are already on stdout
+            who = entry.args.get("container") or entry.args.get("source", "")
+            log(f"  {entry.stream:>8} | {entry.channel} [{who}] {entry.level.upper():<7} "
+                f"{entry.message[:200]}")
 
     async def event(self, ev: Event) -> None:
         pass  # the hub already logs every event it lets through

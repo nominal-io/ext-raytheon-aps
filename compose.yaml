@@ -193,11 +193,17 @@ services:
     network_mode: host
     restart: on-failure
     command: ["run", "-c", "/config/bridge.yaml"]
-    env_file: [.env]                 # NOMINAL_* connection and dataset RIDs
+    env_file:                 # NOMINAL_* connection and dataset RIDs
+      - path: .env
+        required: false
     volumes:
       - ${BRIDGE_CONFIG_FILE:-./configs/hello-world-sk.yaml}:/config/bridge.yaml:ro
       - ./plugins:/plugins:ro
       - bridge-capture:/capture
+      # Only for the container_logs source: the container engine's socket. Rootful Podman
+      # /run/podman/podman.sock, rootless $XDG_RUNTIME_DIR/podman/podman.sock, Docker
+      # /var/run/docker.sock. On SELinux hosts also add: security_opt: [label=disable]
+      # - /run/podman/podman.sock:/run/container.sock
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "3"}

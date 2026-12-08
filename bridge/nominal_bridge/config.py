@@ -97,6 +97,12 @@ def validate(cfg: dict, *, dry_run: bool = False) -> list[str]:
     health = (cfg.get("health") or {}).get("stream")
     if health:
         streams.add(health)
+    lc = cfg.get("logs") or {}
+    if lc.get("enabled", True) is not False and (lc.get("stream") or health):
+        streams.add(lc.get("stream") or health)
+    if lc.get("min_level") and lc["min_level"].lower() not in (
+            "trace", "debug", "info", "warn", "warning", "error"):
+        errs.append("logs.min_level must be one of trace, debug, info, warning, error")
 
     for i, sink in enumerate(cfg.get("sinks") or []):
         typ = sink.get("type")

@@ -15,3 +15,7 @@ fixtures-large/
 __pycache__/
 dist/
 *.tar.gz
+
+# your lab configs (addresses and ports of your network)
+configs/my-*.yaml
+build/

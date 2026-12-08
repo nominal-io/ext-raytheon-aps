@@ -8,7 +8,32 @@ import traceback
 from . import sinks as _sinks  # noqa: F401  (register built-ins)
 from . import sources as _sources  # noqa: F401
 from .core import SINK_TYPES, SOURCE_TYPES, Context, Hub, Sink, Source, load_plugins
-from .util import log, now_ns
+from . import util
+from .core import LogEntry
+from .util import LEVELS, log, now_ns
+
+
+def log_settings(cfg: dict) -> dict | None:
+    """The bridge's own log lines go to Nominal as a log channel. On by default when a
+    health stream is configured; `logs: {enabled: false}` turns it off."""
+    lc = dict(cfg.get("logs") or {})
+    if lc.get("enabled") is False:
+        return None
+    stream = lc.get("stream") or (cfg.get("health") or {}).get("stream")
+    if not stream:
+        return None
+    return {"stream": stream, "channel": lc.get("channel", "bridge.log"),
+            "min_level": util.norm_level(lc.get("min_level")) or "info"}
+
+
+def _install_log_hook(hub: Hub, lc: dict) -> None:
+    floor = LEVELS[lc["min_level"]]
+
+    def hook(level: str, text: str, source: str) -> None:
+        if LEVELS[level] >= floor:
+            hub.log(LogEntry(lc["stream"], lc["channel"], now_ns(), level, text,
+                             {"source": source, "level": level}, printed=True))
+    util.LOG_HOOK = hook
 
 
 def build(cfg: dict, *, dry_run: bool = False, only: set[str] | None = None,
@@ -37,7 +62,7 @@ async def _supervise(src: Source, state: dict) -> None:
         state[src.name] = 1.0
         try:
             await src.run()
-            src.ctx.log("finished")
+            src.ctx.log("finished", level="info")
             state[src.name] = 0.0
             return
         except asyncio.CancelledError:
@@ -77,8 +102,13 @@ async def run(cfg: dict, *, dry_run: bool = False, only: set[str] | None = None,
     health = cfg.get("health") or {}
     if health.get("stream"):
         hub.streams.add(health["stream"])
+    logs_cfg = log_settings(cfg)
+    if logs_cfg:
+        hub.streams.add(logs_cfg["stream"])
     for s in hub.sinks:
         await s.start(hub.streams)
+    if logs_cfg:
+        _install_log_hook(hub, logs_cfg)
     log(f"bridge up: {len(sources)} source(s) [{', '.join(s.name for s in sources)}], "
         f"sinks [{', '.join(s.type_name for s in hub.sinks)}]")
 
@@ -104,7 +134,8 @@ async def run(cfg: dict, *, dry_run: bool = False, only: set[str] | None = None,
             t.cancel()
         await asyncio.gather(*tasks, house, *waiters, return_exceptions=True)
         await hub.drain()
+        log("bridge stopped", level="info")
+        util.LOG_HOOK = None
         for s in hub.sinks:
             await s.close()
-        log("bridge stopped")
     return hub
